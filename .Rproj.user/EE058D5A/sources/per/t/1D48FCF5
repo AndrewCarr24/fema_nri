@@ -1,0 +1,27 @@
+{
+    "id": "1D48FCF5",
+    "path": "~/national_risk_index/analysis/nri_analysis.R",
+    "project_path": "analysis/nri_analysis.R",
+    "type": "r_source",
+    "hash": "2686142127",
+    "contents": "",
+    "dirty": false,
+    "created": 1743013856829.0,
+    "source_on_save": false,
+    "relative_order": 1,
+    "properties": {
+        "tempName": "Untitled1",
+        "source_window_id": "",
+        "Source": "Source",
+        "cursorPosition": "278,39",
+        "scrollLine": "266"
+    },
+    "folds": "",
+    "lastKnownWriteTime": 1743349997,
+    "encoding": "UTF-8",
+    "collab_server": "",
+    "source_window": "",
+    "last_content_update": 1743349997757,
+    "read_only": false,
+    "read_only_alternatives": []
+}

@@ -1,0 +1,14 @@
+
+
+
+nri_ct_shp %>% 
+  arrange(desc(drgt_riskv)) %>% 
+  select(drgt_risks, drgt_riskv)
+  
+
+select(tract, !!sym(inp_var)) %>%
+  mutate(!!sym(inp_var) := case_when(!!sym(inp_var) == -9999 ~ NA, 
+                                     TRUE ~ !!sym(inp_var)))
+
+  
+76.1^.33333

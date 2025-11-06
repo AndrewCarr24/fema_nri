@@ -1,0 +1,663 @@
+
+library(tidyverse)
+library(here)
+library(glue)
+library(readxl)
+library(janitor)
+library(camiller)
+library(cwi)
+library(stylehaven)
+library(ggpattern)
+library(sf)
+library(fs)
+library(rlang)
+library(furrr)
+
+# Town Pops (2018-2022 ACS) 
+town_pops <- multi_geo_acs("B01003") %>% 
+  label_acs() %>% 
+  filter(level == '3_town') %>% 
+  select(name, town_pop = estimate)
+
+# County Pops 
+ct_counties <- names(regions) %>% str_subset("County") %>% str_subset("(?i)wealthiest|Other", negate = TRUE)
+county_pops <- stack(regions) %>% 
+  tibble %>% 
+  filter(ind %in% ct_counties) %>% 
+  rename(town=values, county=ind) %>% 
+  left_join(town_pops, c("town"="name")) %>% 
+  group_by(county) %>% 
+  summarise(county_pop = sum(town_pop))
+
+# Get 211 data 
+cy_fns <- grep("xlsx", list.files("input_data"), value = TRUE)
+uw_211_tbl <- map_dfr(cy_fns, ~read_xlsx(here(glue("input_data/{.x}"))) %>% clean_names) %>% 
+  mutate(ym_dt = floor_date(call_date, unit = "month"),
+         ym_dt_lab = format(ym_dt, "%b %Y"))
+
+# Top categories
+all_cats <- uw_211_tbl %>% 
+  count(id211counts_category) %>% 
+  arrange(desc(n)) %>% 
+  pull(id211counts_category)
+top_cats <- all_cats[1:5]
+
+# Subcategories
+all_sub_cats <- uw_211_tbl %>% 
+  count(id211counts_sub_category) %>% 
+  arrange(desc(n)) %>% 
+  pull(id211counts_sub_category)
+
+
+###########################
+####### Trend Plots #######
+###########################
+
+
+# Overall CT trend 
+ct_overall_plt <- uw_211_tbl %>% 
+  group_by(ym_dt, ym_dt_lab) %>% 
+  tally() %>% 
+  ungroup %>% 
+  ggplot(aes(x = ym_dt, y = n)) + 
+  geom_line() + 
+  theme_din() + 
+  theme(legend.position = "none",
+        plot.title = element_text(margin = margin(b = 4),size = 34),
+        plot.subtitle = element_text(margin = margin(b = 20),size = 29),
+        axis.title = element_text(size = 24),
+        axis.text = element_text(size = 20)
+        ) + 
+  labs(color = "", x = "", y = "Monthly Calls",
+       title = "Monthly call volume ranges from 25K to 45K per month",
+       subtitle = "Monthly Call Volume (CT 211 Call Data 2020-2024)") + 
+  scale_x_datetime(
+    breaks = as.POSIXct(c("2020-01-01 00:00:00", "2021-01-01 00:00:00", "2022-01-01 00:00:00", 
+                          "2023-01-01 00:00:00", "2024-01-01 00:00:00")),
+    date_labels = "%Y"
+  )
+
+# CT trends for top five categories
+ct_top_cat_plt <- uw_211_tbl %>% 
+  group_by(ym_dt, ym_dt_lab, id211counts_category) %>% 
+  tally() %>% 
+  ungroup %>% 
+  filter(id211counts_category %in% top_cats) %>% 
+  ggplot(aes(x = ym_dt, y = n)) + 
+  geom_line() + 
+  facet_wrap(~id211counts_category, nrow = 1) + 
+  theme_din() + 
+  theme(legend.position = "none",
+        plot.title = element_text(margin = margin(b = 4),size = 32),
+        plot.subtitle = element_text(margin = margin(b = 20),size = 27),
+        axis.title = element_text(size = 24),
+        axis.text = element_text(size = 20),
+        strip.text = element_text(size = 20)
+  ) +  
+  labs(color = "", x = "", y = "Monthly Calls",
+       title = "Housing and mental health/addiction calls have increased, while healthcare calls have declined",
+       subtitle = "Monthly Call Volume by Category (CT 211 Call Data 2020-2024)") + 
+  scale_x_datetime(
+    breaks = as.POSIXct(c("2020-01-01 00:00:00", "2024-01-01 00:00:00")),
+    date_labels = "%Y"
+  )
+
+## Distribution by County 
+
+# Filter to CT calls
+uw_211_ct_tbl <- uw_211_tbl %>%   
+  filter(state == "CT") %>% 
+  inner_join(town_pops, c("town" = "name")) %>% 
+  relocate(town_pop, .after=town) %>% 
+  left_join(county_pops, "county") %>% 
+  relocate(county_pop, .after=county)
+
+# Get county plt
+county_call_rate_month_plt <- uw_211_ct_tbl %>% 
+  group_by(ym_dt, ym_dt_lab, county) %>% 
+  summarise(n = n(),
+            pop = county_pop[1], .groups = 'drop') %>% 
+  mutate(monthly_call_per_10k = round(1e4 * n/pop), 
+         county = str_replace(county, " County", "")) %>% 
+  ggplot(aes(x = ym_dt, y = monthly_call_per_10k)) + 
+  geom_line() + 
+  facet_wrap(~county, nrow = 2) + 
+  theme_din() + 
+  theme(legend.position = "none",
+        plot.title = element_text(margin = margin(b = 4),size = 31),
+        plot.subtitle = element_text(margin = margin(b = 20),size = 25),
+        axis.title = element_text(size = 22),
+        axis.text = element_text(size = 18),
+        strip.text = element_text(size = 19)
+  ) +  
+  scale_x_datetime(
+    breaks = as.POSIXct(c("2020-01-01 00:00:00", "2024-01-01 00:00:00")),
+    date_labels = "%Y"
+  ) + 
+  labs(x = "", y = "Monthly Calls/10K", title = "Hartford and New Haven counties have the highest monthly call rates",
+       subtitle = "Monthly Call Volume per 10K Residents by County (CT 211 Call Data 2020-2024)")
+
+# All counties using 211 except Tolland, with Hartford and New Haven at top 
+county_call_rate_year_plt <- uw_211_ct_tbl %>% 
+  mutate(year = year(ym_dt)) %>% 
+  group_by(year, county) %>% 
+  summarise(ym_dt = ym_dt[1],
+            n = n(),
+            pop = county_pop[1], .groups = 'drop') %>% 
+  mutate(annual_call_per_10k = round(1e4 * n/pop), 
+         county = str_replace(county, " County", "")) %>% 
+  ggplot(aes(x = ym_dt, y = annual_call_per_10k)) + 
+  geom_line() + 
+  facet_wrap(~county, nrow = 2) + 
+  theme_din() + 
+  theme(legend.position = "none",
+        plot.title = element_text(margin = margin(b = 4),size = 31),
+        plot.subtitle = element_text(margin = margin(b = 20),size = 25),
+        axis.title = element_text(size = 22),
+        axis.text = element_text(size = 18),
+        strip.text = element_text(size = 19),
+        panel.spacing = unit(.5, "cm")
+  ) +  
+  scale_x_datetime(
+    breaks = as.POSIXct(c("2020-01-01 00:00:00", "2024-01-01 00:00:00")),
+    date_labels = "%Y"
+  ) + 
+  labs(x = "", y = "Annual Calls/10K", title = "Hartford and New Haven counties have the highest annual call rates",
+       subtitle = "Annual Call Volume per 10K Residents by County (CT 211 Call Data 2020-2024)")
+
+
+#######################
+######## Maps #########
+#######################
+
+
+## Overall calls by town map 
+
+# Get map table 
+town_map_tbl <- uw_211_ct_tbl %>%
+  mutate(year = year(ym_dt)) %>% 
+  group_by(year, town) %>% 
+  summarise(n = n(),
+            pop = town_pop[1], .groups = 'drop') %>% 
+  mutate(call_per_10k = round(1e4 * n/pop)) %>% 
+  group_by(town) %>% 
+  summarise(call_per_10k = mean(call_per_10k)) %>% 
+  left_join(town_sf, c("town" = "name")) 
+
+# Legend bounds 
+lb <- min(town_map_tbl$call_per_10k)
+ub <- max(town_map_tbl$call_per_10k)
+
+# Town map plt 
+town_map <- ggplot(town_map_tbl) + 
+  geom_sf(aes(geometry=geometry, fill=call_per_10k)) + 
+  rcartocolor::scale_fill_carto_c(palette = "PurpOr", na.value = "#e9e9e9",
+                                  labels = scales::label_comma(),
+                                  limits = c(lb, ub)) +
+  theme_din() +
+  theme(panel.grid.major = element_blank(), 
+        panel.grid.minor = element_blank(),
+        axis.text = element_blank(),
+        plot.title = element_text(
+          margin = margin(b = 4),
+          size = 28
+        ),
+        plot.subtitle = element_text(
+          margin = margin(b = 20),
+          size = 21
+        ),
+        strip.text = element_text(size = 18),
+        legend.title = element_text(size = 17),
+        legend.text = element_text(size = 12)
+  ) + 
+  labs(fill = "Yearly Calls/10K", title = "Hartford and New Haven have the highest average yearly calls per 10K residents",
+       subtitle = "Average Yearly Calls Per 10K Residents by Town (CT 211 Call Data 2020-2024)")  
+
+## Percent change from 2023 to 2024 by town map 
+
+# Get perc change town map table 
+perc_chg_town_map_tbl <- uw_211_ct_tbl %>%
+  mutate(year = year(ym_dt)) %>% 
+  group_by(town, year) %>% 
+  summarise(n = n(),
+            pop = town_pop[1], .groups = 'drop') %>% 
+  mutate(call_per_10k = round(1e4 * n/pop)) %>% 
+  group_by(town) %>% 
+  summarise(perc_chg = round(100 * (call_per_10k[year == 2024]-call_per_10k[year == 2023])/call_per_10k[year == 2023])) %>% 
+  left_join(town_sf, c("town" = "name")) 
+
+# Percent change town map 
+town_perc_chg_map <- perc_chg_town_map_tbl %>% 
+  mutate(perc_chg_bucket = cut(perc_chg, 
+                             breaks = c(-Inf, -25, -10, 10, 25, Inf), 
+                             labels = c("<-25%", "-25 to -10%", "-10 to 10%", "10 to 25%", "25%+"),
+                             right = FALSE)) %>%
+           ggplot() + 
+           geom_sf(aes(geometry=geometry, fill=perc_chg_bucket)) + 
+  # rcartocolor::scale_fill_carto_d(palette = "RedBlue", na.value = "#e9e9e9") + 
+  scale_fill_manual(values = c("<-25%" = "#0000FF", 
+                               "-25 to -10%" = "#BCBCFF", 
+                               "-10 to 10%" = "#e9e9e9", 
+                               "10 to 25%" = "#FFBCBC", 
+                               "25%+" = "#FF0000"),
+                    na.value = "#e9e9e9") +
+  theme_din() +
+  theme(panel.grid.major = element_blank(), 
+        panel.grid.minor = element_blank(),
+        axis.text = element_blank(),
+        plot.title = element_text(
+          margin = margin(b = 4),
+          size = 28
+        ),
+        plot.subtitle = element_text(
+          margin = margin(b = 20),
+          size = 21
+        ),
+        strip.text = element_text(size = 18),
+        legend.title = element_text(size = 17),
+        legend.text = element_text(size = 16)
+  ) + 
+  labs(fill = "Percent Change", title = "Most towns saw an increase in per capita call volume since 2023",
+       subtitle = "Percent Change in Calls Per 10K Residents from 2023 to 2024 (CT 211 Call Data)")  
+
+## Percent change from 2023 to 2024 by town map (food category)
+
+# Get perc change town map table 
+perc_chg_food_town_map_tbl <- uw_211_ct_tbl %>%
+  filter(id211counts_category == "Food") %>% 
+  mutate(year = year(ym_dt)) %>% 
+  group_by(town, year) %>% 
+  summarise(n = n(),
+            pop = town_pop[1], .groups = 'drop') %>%
+  rename(name = town) %>%
+  full_join(map_dfr(2020:2024, ~town_sf %>% mutate(year = .x)), c("name", "year")) %>% 
+  mutate(call_per_10k = round(1e4 * n/pop)) %>% 
+  group_by(name) %>% 
+  reframe(perc_chg = round(100 * (call_per_10k[year == 2024]-call_per_10k[year == 2023])/call_per_10k[year == 2023]),
+          calls_2024 = n[year == 2024],
+          calls_2023 = n[year == 2023]) %>% 
+  mutate(perc_chg = case_when(calls_2024 < 5 | calls_2024 < 5 ~ NA,
+                              TRUE ~ perc_chg)) %>%
+  left_join(town_sf, "name") %>% 
+  mutate(perc_chg_bucket = cut(perc_chg, 
+                               breaks = c(-Inf, -25, -10, 10, 25, Inf), 
+                               labels = c("<-25%", "-25 to -10%", "-10 to 10%", "10 to 25%", "25%+"),
+                               right = FALSE))
+
+# Percent change town map 
+town_food_perc_chg_map <- ggplot() + 
+  # Use geom_sf_pattern instead of geom_sf
+  geom_sf_pattern(data = perc_chg_food_town_map_tbl %>% filter(is.na(perc_chg_bucket)),
+                  mapping = aes(geometry = geometry), pattern = "stripe",
+                  pattern_color = "purple", pattern_angle = 45, pattern_density = 0.03,      
+                  pattern_spacing = 0.02) +  
+  geom_sf(data = perc_chg_food_town_map_tbl %>% filter(!is.na(perc_chg_bucket)),
+          aes(geometry=geometry, fill=perc_chg_bucket)) + 
+  scale_fill_manual(values = c("<-25%" = "#0000FF", 
+                               "-25 to -10%" = "#BCBCFF", 
+                               "-10 to 10%" = "#e9e9e9", 
+                               "10 to 25%" = "#FFBCBC", 
+                               "25%+" = "#FF0000"),
+                    na.value = "#e9e9e9") +
+  theme_din() +
+  theme(panel.grid.major = element_blank(), 
+        panel.grid.minor = element_blank(),
+        axis.text = element_blank(),
+        plot.title = element_text(
+          margin = margin(b = 4),
+          size = 28
+        ),
+        plot.subtitle = element_text(
+          margin = margin(b = 20),
+          size = 21
+        ),
+        strip.text = element_text(size = 18),
+        legend.title = element_text(size = 17),
+        legend.text = element_text(size = 16),
+        plot.caption = element_text(size = 16)
+  ) + 
+  labs(fill = "Percent Change", title = "Most towns saw a large increase in food-related calls since 2023",
+       subtitle = "Percent Change in Food Related Calls Per 10K Residents from 2023 to 2024 (CT 211 Call Data)",
+       caption = "*Towns with fewer than five calls in either year are represented as striped regions.")  
+
+## Write main plots to output 
+plts <- list(
+  ct_overall_plt = ct_overall_plt, 
+  ct_top_cat_plt = ct_top_cat_plt, 
+  county_call_rate_month_plt = county_call_rate_month_plt, 
+  county_call_rate_year_plt = county_call_rate_year_plt, 
+  town_map = town_map,
+  town_perc_chg_map = town_perc_chg_map,
+  town_food_perc_chg_map = town_food_perc_chg_map
+)
+
+walk(names(plts), function(name) {
+  
+  inp_width = 7
+  inp_height = 4.5
+  
+  if(name == "ct_top_cat_plt"){
+    inp_width = 9
+    inp_height = 4
+  }
+  write_plot(plts[[name]],
+             filename = name,  # Use the list's name as the filename
+             dir = "plots/main",
+             dpi = 220, 
+             add_logo = FALSE,
+             devs = list(png = "png"),
+             separate_dirs = FALSE,
+             width = inp_width,
+             height = inp_height
+  )
+})
+
+## County-level call rates by category (all categories)
+
+# Create call_rates_by_county_and_category folder
+suppressWarnings(dir.create(glue("plots/call_rates_by_county_and_category"), recursive = TRUE))
+
+# Create call rate by county/category maps and write to call_rates_by_county_and_category
+walk(seq_along(all_cats), function(idx){
+
+  county_cat_plt <- uw_211_ct_tbl %>% 
+    filter(id211counts_category == all_cats[idx]) %>% 
+    mutate(year = year(ym_dt)) %>% 
+    group_by(year, county) %>% 
+    summarise(ym_dt = ym_dt[1],
+              n = n(),
+              pop = county_pop[1], .groups = 'drop') %>% 
+    mutate(annual_call_per_10k = round(1e4 * n/pop), 
+           county = str_replace(county, " County", "")) %>% 
+    ggplot(aes(x = ym_dt, y = annual_call_per_10k)) + 
+    geom_line() + 
+    facet_wrap(~county, nrow = 2) + 
+    theme_din() + 
+    theme(legend.position = "none",
+          plot.title = element_text(margin = margin(b = 4),size = 31),
+          plot.subtitle = element_text(margin = margin(b = 20),size = 25),
+          axis.title = element_text(size = 22),
+          axis.text = element_text(size = 18),
+          strip.text = element_text(size = 19),
+          panel.spacing = unit(.5, "cm")
+    ) +  
+    scale_x_datetime(
+      breaks = as.POSIXct(c("2020-01-01 00:00:00", "2024-01-01 00:00:00")),
+      date_labels = "%Y"
+    ) + 
+    labs(x = "", y = "Annual Calls/10K",
+         subtitle = "Call Volume per 10K Residents by County (CT 211 Call Data 2020-2024)",
+         title = glue("Annual {all_cats[idx]} Call Rates"))
+  
+  write_plot(county_cat_plt,
+             filename = glue("call_rates_by_county_and_category/{idx}_{str_replace_all(tolower(all_cats[idx]), ' ', '_')}"),  # Use the list's name as the filename
+             dir = "plots",
+             dpi = 220, 
+             add_logo = FALSE,
+             devs = list(png = "png"),
+             separate_dirs = FALSE,
+  
+  )
+  
+})
+
+## County-level call rates by subcategory (all subcategories)
+
+# Create call_rates_by_county_and_subcategory folder
+suppressWarnings(dir.create(glue("plots/call_rates_by_county_and_subcategory"), recursive = TRUE))
+
+# Create call rate by county/subcategory maps and write to call_rates_by_county_and_subcategory
+walk(seq_along(all_sub_cats), function(idx){
+  
+  county_cat_plt <- uw_211_ct_tbl %>% 
+    filter(id211counts_sub_category == all_sub_cats[idx]) %>% 
+    mutate(year = year(ym_dt)) %>% 
+    group_by(year, county) %>% 
+    summarise(ym_dt = ym_dt[1],
+              n = n(),
+              pop = county_pop[1], .groups = 'drop') %>% 
+    mutate(annual_call_per_10k = round(1e4 * n/pop), 
+           county = str_replace(county, " County", "")) %>% 
+    ggplot(aes(x = ym_dt, y = n)) + 
+    geom_line() + 
+    facet_wrap(~county, nrow = 2) + 
+    theme_din() + 
+    theme(legend.position = "none",
+          plot.title = element_text(margin = margin(b = 4),size = 31),
+          plot.subtitle = element_text(margin = margin(b = 20),size = 25),
+          axis.title = element_text(size = 22),
+          axis.text = element_text(size = 18),
+          strip.text = element_text(size = 19),
+          panel.spacing = unit(.5, "cm")
+    ) +  
+    scale_x_datetime(
+      breaks = as.POSIXct(c("2020-01-01 00:00:00", "2024-01-01 00:00:00")),
+      date_labels = "%Y"
+    ) + 
+    labs(x = "", y = "Annual Calls",
+         subtitle = "Call Volume by County (CT 211 Call Data 2020-2024)",
+         title = glue("Annual {all_sub_cats[idx]} call volume"))
+  
+  cat_lab <- str_replace_all(tolower(all_sub_cats[idx]), ' ', '_') %>% 
+    str_replace_all("\\/", "")
+  
+  write_plot(county_cat_plt,
+             filename = glue("call_rates_by_county_and_subcategory/{idx}_{cat_lab}"),  # Use the list's name as the filename
+             dir = "plots",
+             dpi = 220, 
+             add_logo = FALSE,
+             devs = list(png = "png"),
+             separate_dirs = FALSE,
+             
+  )
+  
+})
+
+## Get town-level percent change maps (all categories)
+
+# Create maps and save to perc_chg_map_by_category
+walk(seq_along(all_cats), function(idx){
+  
+  # Get cat 
+  inp_cat <- all_cats[idx]
+  
+  # Get perc change town map table 
+  perc_chg_cat_town_map_tbl <- uw_211_ct_tbl %>%
+    filter(id211counts_category == inp_cat) %>% 
+    mutate(year = year(ym_dt)) %>% 
+    group_by(town, year) %>% 
+    summarise(n = n(),
+              pop = town_pop[1], .groups = 'drop') %>%
+    rename(name = town) %>%
+    full_join(map_dfr(2020:2024, ~town_sf %>% mutate(year = .x)), c("name", "year")) %>% 
+    mutate(call_per_10k = round(1e4 * n/pop)) %>% 
+    group_by(name) %>% 
+    reframe(perc_chg = round(100 * (call_per_10k[year == 2024]-call_per_10k[year == 2023])/call_per_10k[year == 2023]),
+            calls_2024 = n[year == 2024],
+            calls_2023 = n[year == 2023]) %>% 
+    mutate(perc_chg = case_when(calls_2024 < 5 | calls_2024 < 5 ~ NA,
+                                TRUE ~ perc_chg)) %>%
+    # replace_na(list(perc_chg = 0)) %>% 
+    left_join(town_sf, "name") %>% 
+    mutate(perc_chg_bucket = cut(perc_chg, 
+                                 breaks = c(-Inf, -25, -10, 10, 25, Inf), 
+                                 labels = c("<-25%", "-25 to -10%", "-10 to 10%", "10 to 25%", "25%+"),
+                                 right = FALSE))
+  
+  # Percent change town map 
+  town_cat_perc_chg_map <- ggplot() + 
+    # Use geom_sf_pattern instead of geom_sf
+    geom_sf_pattern(data = perc_chg_cat_town_map_tbl %>% filter(is.na(perc_chg_bucket)),
+                    mapping = aes(geometry = geometry), pattern = "stripe",
+                    pattern_color = "purple", pattern_angle = 45, pattern_density = 0.03,      
+                    pattern_spacing = 0.02) +  
+    geom_sf(data = perc_chg_cat_town_map_tbl %>% filter(!is.na(perc_chg_bucket)),
+            aes(geometry=geometry, fill=perc_chg_bucket)) + 
+    scale_fill_manual(values = c("<-25%" = "#0000FF", 
+                                 "-25 to -10%" = "#BCBCFF", 
+                                 "-10 to 10%" = "#e9e9e9", 
+                                 "10 to 25%" = "#FFBCBC", 
+                                 "25%+" = "#FF0000"),
+                      na.value = "#e9e9e9") +
+    theme_din() +
+    theme(panel.grid.major = element_blank(), 
+          panel.grid.minor = element_blank(),
+          axis.text = element_blank(),
+          plot.title = element_text(
+            margin = margin(b = 4),
+            size = 28
+          ),
+          plot.subtitle = element_text(
+            margin = margin(b = 20),
+            size = 21
+          ),
+          strip.text = element_text(size = 18),
+          legend.title = element_text(size = 17),
+          legend.text = element_text(size = 16),
+          plot.caption = element_text(size = 16)
+    ) + 
+    labs(fill = "Percent Change",
+         title = glue("{inp_cat}"),
+         subtitle = glue("Percent Change in Calls Per 10K Residents from 2023 to 2024 (CT 211 Call Data)"),
+         caption = "*Towns with fewer than five calls in either year are represented as striped regions.")  
+
+  cat_lab <- str_replace_all(tolower(inp_cat), ' ', '_') %>% 
+    str_replace_all("\\/", "")
+    
+  write_plot(town_cat_perc_chg_map,
+             filename = glue("perc_chg_map_by_category/{idx}_{cat_lab}"),  # Use the list's name as the filename
+             dir = "plots",
+             dpi = 220, 
+             add_logo = FALSE,
+             devs = list(png = "png"),
+             separate_dirs = FALSE,
+             )
+
+})
+
+## County-level and town-level percent change subcategory maps 
+
+# County sf 
+county_sf <- uw_211_ct_tbl %>% 
+  distinct(county, town) %>% 
+  left_join(town_sf, c("town"="name")) %>% 
+  group_by(county) %>% 
+  summarise(geometry = st_union(geometry)) %>% 
+  mutate(geometry = st_make_valid(geometry)) %>% 
+  rename(name=county)
+
+# Create county folders 
+walk(unique(cats_by_subcats$id211counts_category), 
+     ~dir_create(here(glue("plots/perc_chg_map_by_subcategory/county/{str_replace_all(tolower(.x), ' ', '_')}"))))
+
+# Create town folders 
+walk(unique(cats_by_subcats$id211counts_category), 
+     ~dir_create(here(glue("plots/perc_chg_map_by_subcategory/town/{str_replace_all(tolower(.x), ' ', '_')}"))))
+
+# Cat by subcat table 
+cats_by_subcats <- uw_211_ct_tbl %>% 
+  count(id211counts_category, id211counts_sub_category) %>% 
+  arrange(id211counts_category, desc(n))
+
+future::multisession()
+
+# Create subcategory maps 
+future_walk(seq_along(cats_by_subcats$id211counts_sub_category), function(idx){
+  
+  # Get categories and subcategories
+  inp_cat <- cats_by_subcats$id211counts_category[idx]
+  inp_sub_cat <- cats_by_subcats$id211counts_sub_category[idx]
+  
+  # Create county and town maps
+  walk(c('county', 'town'), function(inp_reg){
+  
+    # Set parms based on inp_reg
+    if(inp_reg == 'county'){
+      reg_sf <- county_sf 
+      min_call_val <- 15
+      min_call_lab <- 'fifteen'
+    }else if(inp_reg == 'town'){
+      reg_sf <- town_sf
+      min_call_val <- 5
+      min_call_lab <- 'five'
+    }
+    
+    # Table for percent change map
+    perc_chg_sub_cat_map_tbl <- uw_211_ct_tbl %>%
+      filter(id211counts_sub_category == inp_sub_cat) %>% 
+      mutate(year = year(ym_dt)) %>% 
+      group_by(!!sym(inp_reg), year) %>% 
+      summarise(n = n(),
+                pop = county_pop[1], .groups = 'drop') %>%
+      rename(name = !!sym(inp_reg)) %>%
+      full_join(map_dfr(2020:2024, ~reg_sf %>% mutate(year = .x)), c("name", "year")) %>% 
+      mutate(call_per_10k = round(1e4 * n/pop)) %>% 
+      group_by(name) %>% 
+      reframe(perc_chg = round(100 * (call_per_10k[year == 2024]-call_per_10k[year == 2023])/call_per_10k[year == 2023]),
+              calls_2024 = n[year == 2024],
+              calls_2023 = n[year == 2023]) %>% 
+      mutate(perc_chg = case_when(calls_2024 < min_call_val | calls_2024 < min_call_val ~ NA,
+                                  TRUE ~ perc_chg)) %>%
+      left_join(reg_sf, "name") %>% 
+      mutate(perc_chg_bucket = cut(perc_chg, 
+                                   breaks = c(-Inf, -25, -10, 10, 25, Inf), 
+                                   labels = c("<-25%", "-25 to -10%", "-10 to 10%", "10 to 25%", "25%+"),
+                                   right = FALSE))
+    
+    # Percent change map 
+    sub_cat_perc_chg_map <- ggplot() + 
+      # Use geom_sf_pattern instead of geom_sf
+      geom_sf_pattern(data = perc_chg_sub_cat_map_tbl %>% filter(is.na(perc_chg_bucket)),
+                      mapping = aes(geometry = geometry), pattern = "stripe",
+                      pattern_color = "purple", pattern_angle = 45, pattern_density = 0.03,      
+                      pattern_spacing = 0.02) +  
+      geom_sf(data = perc_chg_sub_cat_map_tbl %>% filter(!is.na(perc_chg_bucket)),
+              aes(geometry=geometry, fill=perc_chg_bucket)) + 
+      scale_fill_manual(values = c("<-25%" = "#0000FF", 
+                                   "-25 to -10%" = "#BCBCFF", 
+                                   "-10 to 10%" = "#e9e9e9", 
+                                   "10 to 25%" = "#FFBCBC", 
+                                   "25%+" = "#FF0000"),
+                        na.value = "#e9e9e9") +
+      theme_din() +
+      theme(panel.grid.major = element_blank(), 
+            panel.grid.minor = element_blank(),
+            axis.text = element_blank(),
+            plot.title = element_text(
+              margin = margin(b = 4),
+              size = 28
+            ),
+            plot.subtitle = element_text(
+              margin = margin(b = 20),
+              size = 21
+            ),
+            strip.text = element_text(size = 18),
+            legend.title = element_text(size = 17),
+            legend.text = element_text(size = 16),
+            plot.caption = element_text(size = 16)
+      ) + 
+      labs(fill = "Percent Change",
+           title = glue("{inp_sub_cat}"),
+           subtitle = glue("Percent Change in Calls Per 10K Residents from 2023 to 2024 (CT 211 Call Data)"),
+           caption = glue("*Regions with fewer than {min_call_lab} calls in either year are represented as striped regions."))  
+    
+    # Parms for fn
+    cat_lab <- str_replace_all(tolower(inp_cat), ' ', '_') %>% 
+      str_replace_all("\\/", "")
+    sub_cat_lab <- str_replace_all(tolower(inp_sub_cat), ' ', '_') %>% 
+      str_replace_all("\\/", "")
+    inp_reg_lab <- tolower(inp_reg)
+    
+    # Write plot to output 
+    write_plot(sub_cat_perc_chg_map,
+               filename = glue("perc_chg_map_by_subcategory/{inp_reg_lab}/{cat_lab}/{idx}_{sub_cat_lab}"),  # Use the list's name as the filename
+               dir = "plots",
+               dpi = 220, 
+               add_logo = FALSE,
+               devs = list(png = "png"),
+               separate_dirs = FALSE,
+    )
+    
+  })
+
+})
